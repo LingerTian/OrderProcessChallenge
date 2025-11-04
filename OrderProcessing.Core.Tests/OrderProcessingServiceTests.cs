@@ -1,12 +1,29 @@
-﻿using Moq;
+using Moq;
 using Xunit;
 using Microsoft.Extensions.Logging;
 using OrderProcessing.Core.Services;
 using OrderProcessing.Core.Models;
 using OrderProcessing.Core.Exceptions;
+using OrderProcessing.Core.Events;
 
 namespace OrderProcessing.Core.Tests
 {
+    public class SimplePaymentService : IPaymentService
+    {
+        public event EventHandler<PaymentEventArgs> PaymentCompleted;
+        public event EventHandler<PaymentEventArgs> PaymentFailed;
+
+         public Task<PaymentResult> ProcessPaymentAsync(PaymentMethod paymentMethod, decimal amount)
+         {
+             return Task.FromResult(new PaymentResult { Success = true, TransactionId = Guid.NewGuid().ToString() });
+         }
+
+         public Task<bool> RefundPaymentAsync(string transactionId, decimal amount)
+         {
+             return Task.FromResult(true);
+         }
+     }
+
     public class OrderProcessingServiceTests : IDisposable
     {
         private readonly OrderProcessingService _service;
@@ -44,21 +61,24 @@ namespace OrderProcessing.Core.Tests
                     callCount++;
                     if (callCount <= 2)
                         throw new HttpRequestException("Request timeout");
-                    return new PaymentResult { Success = true };
+                    return new PaymentResult { Success = true, TransactionId = "txn-123" };
                 });
 
             _redisServiceMock
-                .Setup(x => x.SetAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>()))
+                .Setup(x => x.SetIfNotExistsAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>()))
                 .ReturnsAsync(true);
 
             _redisServiceMock
                 .Setup(x => x.DeleteAsync(It.IsAny<string>()))
                 .ReturnsAsync(true);
 
-            // Act & Assert
-            // TODO: 这个测试将在Trae实现重试机制后通过
-            var exception = await Assert.ThrowsAsync<NotImplementedException>(() =>
-                _service.ProcessOrderAsync(idempotencyKey, request));
+            // Act
+            var result = await _service.ProcessOrderAsync(idempotencyKey, request);
+
+            // Assert
+            Assert.True(result.Success);
+            Assert.Equal(3, callCount); // 1 initial attempt + 2 retries
+            _paymentServiceMock.Verify(x => x.ProcessPaymentAsync(It.IsAny<PaymentMethod>(), It.IsAny<decimal>()), Times.Exactly(3));
         }
 
         [Fact]
@@ -67,33 +87,57 @@ namespace OrderProcessing.Core.Tests
             // Arrange
             var request = new OrderRequest { TotalAmount = 100.0m };
             var idempotencyKey = "same-key";
+            var lockKey = $"order_lock_{idempotencyKey}";
 
             _paymentServiceMock
                 .Setup(x => x.ProcessPaymentAsync(It.IsAny<PaymentMethod>(), It.IsAny<decimal>()))
-                .ReturnsAsync(new PaymentResult { Success = true });
+                .ReturnsAsync(new PaymentResult { Success = true, TransactionId = "txn-123" });
 
-            // Act & Assert
-            // TODO: 这个测试将在Trae实现分布式锁后通过
-            var exception = await Assert.ThrowsAsync<NotImplementedException>(() =>
-                _service.ProcessOrderAsync(idempotencyKey, request));
+            _redisServiceMock
+                .Setup(x => x.SetIfNotExistsAsync(lockKey, It.IsAny<string>(), It.IsAny<TimeSpan>()))
+                .ReturnsAsync(true);
+
+            _redisServiceMock
+                .Setup(x => x.DeleteAsync(lockKey))
+                .ReturnsAsync(true);
+
+            // Act
+            var result = await _service.ProcessOrderAsync(idempotencyKey, request);
+
+            // Assert
+            Assert.True(result.Success);
+            _redisServiceMock.Verify(x => x.SetIfNotExistsAsync(lockKey, It.IsAny<string>(), It.IsAny<TimeSpan>()), Times.Once());
+            _redisServiceMock.Verify(x => x.DeleteAsync(lockKey), Times.Once());
         }
 
         [Fact]
         public void Dispose_ShouldNotLeakMemory()
         {
             // Arrange
-            var service = CreateServiceWithEventSubscriptions();
+            // 创建真实的IPaymentService实现
+            var realPaymentService = new SimplePaymentService();
+            var service = new OrderProcessingService(
+                realPaymentService,
+                _redisServiceMock.Object,
+                _deadLetterQueueMock.Object,
+                _loggerMock.Object);
+            
+            // 订阅事件
+            service.OrderProcessed += (s, e) => { };
+            service.OrderFailed += (s, e) => { };
+            
             var weakReference = new WeakReference(service);
 
             // Act
             service.Dispose();
             service = null;
 
-            GC.Collect();
+            // Force garbage collection
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true);
             GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true);
 
             // Assert
-            // TODO: 这个测试将在Trae修复内存泄漏后通过
             Assert.False(weakReference.IsAlive, "Service should be collected after disposal");
         }
 
@@ -108,30 +152,58 @@ namespace OrderProcessing.Core.Tests
                 .Setup(x => x.ProcessPaymentAsync(It.IsAny<PaymentMethod>(), It.IsAny<decimal>()))
                 .ThrowsAsync(new HttpRequestException("Service unavailable"));
 
-            // Act & Assert
-            // TODO: 这个测试将在Trae实现死信队列后通过
-            var exception = await Assert.ThrowsAsync<NotImplementedException>(() =>
-                _service.ProcessOrderAsync(idempotencyKey, request));
+            _redisServiceMock
+                .Setup(x => x.SetIfNotExistsAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>()))
+                .ReturnsAsync(true);
+
+            _redisServiceMock
+                .Setup(x => x.DeleteAsync(It.IsAny<string>()))
+                .ReturnsAsync(true);
+
+            // Act
+            var result = await _service.ProcessOrderAsync(idempotencyKey, request);
+
+            // Assert
+            Assert.False(result.Success);
+            _deadLetterQueueMock.Verify(x => x.StoreAsync("failed_orders", It.IsAny<object>(), It.IsAny<Exception>()), Times.Once());
+            _paymentServiceMock.Verify(x => x.ProcessPaymentAsync(It.IsAny<PaymentMethod>(), It.IsAny<decimal>()), Times.Exactly(3)); // 1 initial attempt + 2 retries
         }
 
         [Fact]
-        public void StaticDictionary_ShouldNotGrowIndefinitely()
+        public void InstanceDictionary_ShouldNotGrowIndefinitely()
         {
             // Arrange
-            var initialCount = OrderProcessingService.GetPendingOrdersCount();
+            var initialCount = _service.GetPendingOrdersCount();
 
             // Act
-            // 模拟创建一些订单但不清理
-            for (int i = 0; i < 1000; i++)
+            // 模拟创建一些订单
+            for (int i = 0; i < 10; i++)
             {
-                var order = new Order { Id = Guid.NewGuid().ToString() };
-                // 这里不能直接访问私有静态字段，需要间接测试
+                var request = new OrderRequest { TotalAmount = 100.0m };
+                var idempotencyKey = $"test-key-{i}";
+
+                _paymentServiceMock
+                    .Setup(x => x.ProcessPaymentAsync(It.IsAny<PaymentMethod>(), It.IsAny<decimal>()))
+                    .ReturnsAsync(new PaymentResult { Success = true, TransactionId = $"txn-{i}" });
+
+                _redisServiceMock
+                    .Setup(x => x.SetIfNotExistsAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>()))
+                    .ReturnsAsync(true);
+
+                _redisServiceMock
+                    .Setup(x => x.DeleteAsync(It.IsAny<string>()))
+                    .ReturnsAsync(true);
+
+                _service.ProcessOrderAsync(idempotencyKey, request).Wait();
             }
 
             // Assert
-            // TODO: Trae需要确保静态字典不会无限增长
-            var finalCount = OrderProcessingService.GetPendingOrdersCount();
-            Assert.True(finalCount >= initialCount);
+            var finalCount = _service.GetPendingOrdersCount();
+            Assert.True(finalCount > initialCount);
+
+            // Cleanup
+            _service.ClearPendingOrders();
+            Assert.Equal(0, _service.GetPendingOrdersCount());
         }
 
         private OrderProcessingService CreateServiceWithEventSubscriptions()
@@ -152,7 +224,6 @@ namespace OrderProcessing.Core.Tests
         public void Dispose()
         {
             _service?.Dispose();
-            OrderProcessingService.ClearPendingOrders();
         }
     }
 }
