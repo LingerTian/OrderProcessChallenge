@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Serialization;
+using System.Text.Json.Serialization;
 
 namespace OrderProcessing.Core.Models
 {
@@ -80,5 +80,14 @@ namespace OrderProcessing.Core.Models
         public string? StackTrace { get; set; }
         public string? Type { get; set; }
         public DateTime OccurredAt { get; set; }
+    }
+
+    public class FailedOrderMessage
+    {
+        public string? IdempotencyKey { get; set; }
+        public OrderRequest? OrderRequest { get; set; }
+        public string? ExceptionMessage { get; set; }
+        public string? StackTrace { get; set; }
+        public DateTime Timestamp { get; set; }
     }
 }
