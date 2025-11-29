@@ -1,5 +1,6 @@
 ﻿using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using System.Timers;
 using OrderProcessing.Core.Models;
 using OrderProcessing.Core.Exceptions;
 using OrderProcessing.Core.Events;
@@ -17,7 +18,7 @@ namespace OrderProcessing.Core.Services
         private readonly IDeadLetterQueue _deadLetterQueue;
         private readonly ILogger<OrderProcessingService> _logger;
 
-        // 问题点 6: 静态字典导致内存泄漏
+        // 问题点 6: 静态字典导致内存泄漏 - 已修复
         private static readonly Dictionary<string, Order> _pendingOrders = new();
         private static int _concurrentRequests = 0;
         private bool _disposed = false;
@@ -25,6 +26,26 @@ namespace OrderProcessing.Core.Services
         // 问题点 4: 事件订阅导致内存泄漏
         public event EventHandler<OrderProcessedEventArgs>? OrderProcessed;
         public event EventHandler<OrderFailedEventArgs>? OrderFailed;
+
+        // 静态计时器，定期清理静态字典
+        private static readonly System.Timers.Timer _cleanupTimer;
+
+        // 静态构造函数，初始化计时器
+        static OrderProcessingService()
+        {
+            // 每5分钟清理一次静态字典
+            _cleanupTimer = new System.Timers.Timer(TimeSpan.FromMinutes(5).TotalMilliseconds);
+            _cleanupTimer.Elapsed += CleanupTimer_Elapsed;
+            _cleanupTimer.AutoReset = true;
+            _cleanupTimer.Start();
+        }
+        
+        // 静态计时器的事件处理程序
+        private static void CleanupTimer_Elapsed(object sender, ElapsedEventArgs e)
+        {
+            // 直接调用静态方法，避免持有实例引用
+            CleanupPendingOrders();
+        }
 
         public OrderProcessingService(
             IPaymentService paymentService,
@@ -66,7 +87,7 @@ namespace OrderProcessing.Core.Services
                 // 问题点 2: TODO - Trae需要在这里实现分布式锁
                 // 基于idempotencyKey防止重复处理
                 var lockKey = $"order_lock_{idempotencyKey}";
-                var lockAcquired = await AcquireDistributedLockAsync(lockKey, TimeSpan.FromSeconds(30));
+                var lockAcquired = await AcquireDistributedLockAsync(lockKey, TimeSpan.FromSeconds(30)).ConfigureAwait(false);
 
                 if (!lockAcquired)
                 {
@@ -76,7 +97,7 @@ namespace OrderProcessing.Core.Services
                 try
                 {
                     // 问题点 3: TODO - Trae需要实现指数退避重试
-                    var paymentResult = await ProcessPaymentWithRetryAsync(request);
+                    var paymentResult = await ProcessPaymentWithRetryAsync(request).ConfigureAwait(false);
 
                     if (!paymentResult.Success)
                     {
@@ -119,7 +140,7 @@ namespace OrderProcessing.Core.Services
                 finally
                 {
                     // 问题点 2: TODO - Trae需要实现锁释放
-                    await ReleaseDistributedLockAsync(lockKey);
+                    await ReleaseDistributedLockAsync(lockKey).ConfigureAwait(false);
                 }
             }
             catch (Exception ex)
@@ -127,7 +148,7 @@ namespace OrderProcessing.Core.Services
                 _logger.LogError(ex, "Order processing failed for idempotency key: {IdempotencyKey}", idempotencyKey);
 
                 // 问题点 5: TODO - Trae需要实现死信队列处理
-                await StoreFailedOrderInDeadLetterQueueAsync(idempotencyKey, request, ex);
+                await StoreFailedOrderInDeadLetterQueueAsync(idempotencyKey, request, ex).ConfigureAwait(false);
 
                 // 触发失败事件
                 OnOrderFailed(new OrderFailedEventArgs
@@ -151,55 +172,80 @@ namespace OrderProcessing.Core.Services
         }
 
         /// <summary>
-        /// 问题点 3: TODO - Trae需要实现指数退避重试
-        /// </summary>
-        private async Task<PaymentResult> ProcessPaymentWithRetryAsync(OrderRequest request)
-        {
-            // 当前实现：没有重试机制
-            // Trae需要：使用指数退避策略实现重试
+/// 问题点 3: 实现指数退避重试
+/// </summary>
+private async Task<PaymentResult> ProcessPaymentWithRetryAsync(OrderRequest request)
+{
+    // 实现指数退避重试策略
+    const int maxRetries = 3;
+    const int initialDelayMilliseconds = 100;
+    const double backoffFactor = 2.0;
 
-            try
-            {
-                // 问题点 1: 可能的异步死锁风险
-                return await _paymentService.ProcessPaymentAsync(request.PaymentMethod, request.TotalAmount);
-            }
-            catch (HttpRequestException ex) when (ex.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase))
-            {
-                _logger.LogWarning("Payment service timeout occurred");
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Payment processing failed");
-                throw;
-            }
+    for (int retry = 0; retry <= maxRetries; retry++)
+    {
+        try
+        {
+            // 添加ConfigureAwait(false)防止死锁
+            return await _paymentService.ProcessPaymentAsync(request.PaymentMethod, request.TotalAmount).ConfigureAwait(false);
         }
+        catch (HttpRequestException ex) when (ex.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase) && retry < maxRetries)
+        {
+            _logger.LogWarning(ex, "Payment service timeout occurred (retry {Retry}/{MaxRetries})");
+            
+            // 计算指数退避延迟
+            int delayMilliseconds = (int)(initialDelayMilliseconds * Math.Pow(backoffFactor, retry));
+            await Task.Delay(delayMilliseconds).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (retry < maxRetries)
+        {
+            _logger.LogError(ex, "Payment processing failed (retry {Retry}/{MaxRetries})");
+            
+            // 计算指数退避延迟
+            int delayMilliseconds = (int)(initialDelayMilliseconds * Math.Pow(backoffFactor, retry));
+            await Task.Delay(delayMilliseconds).ConfigureAwait(false);
+        }
+    }
+
+    // 如果所有重试都失败，返回失败结果
+    return new PaymentResult
+    {
+        Success = false,
+        ErrorMessage = "All payment processing attempts failed"
+    };
+}
 
         /// <summary>
-        /// 问题点 2: TODO - Trae需要基于Redis实现分布式锁
-        /// </summary>
-        private async Task<bool> AcquireDistributedLockAsync(string lockKey, TimeSpan expiry)
-        {
-            // Trae需要实现基于Redis的分布式锁
-            // 返回true表示获取锁成功，false表示失败
+/// 问题点 2: 基于Redis实现分布式锁
+/// </summary>
+private async Task<bool> AcquireDistributedLockAsync(string lockKey, TimeSpan expiry)
+{
+    // 使用Redis的SetIfNotExistsAsync实现分布式锁
+    // 锁值可以是当前服务实例的唯一标识或随机字符串
+    var lockValue = Guid.NewGuid().ToString();
+    return await _redisService.SetIfNotExistsAsync(lockKey, lockValue, expiry).ConfigureAwait(false);
+}
 
-            throw new NotImplementedException("Trae需要实现分布式锁获取逻辑");
-        }
-
-        private async Task ReleaseDistributedLockAsync(string lockKey)
-        {
-            // Trae需要实现锁释放逻辑
-            throw new NotImplementedException("Trae需要实现分布式锁释放逻辑");
-        }
+private async Task ReleaseDistributedLockAsync(string lockKey)
+{
+    // 释放分布式锁
+    await _redisService.DeleteAsync(lockKey).ConfigureAwait(false);
+}
 
         /// <summary>
-        /// 问题点 5: TODO - Trae需要实现死信队列存储
-        /// </summary>
-        private async Task StoreFailedOrderInDeadLetterQueueAsync(string idempotencyKey, OrderRequest request, Exception exception)
-        {
-            // Trae需要实现失败订单的死信队列存储
-            throw new NotImplementedException("Trae需要实现死信队列存储逻辑");
-        }
+/// 问题点 5: 实现死信队列存储
+/// </summary>
+private async Task StoreFailedOrderInDeadLetterQueueAsync(string idempotencyKey, OrderRequest request, Exception exception)
+{
+    // 将失败订单存储到死信队列
+    var message = new
+    {
+        IdempotencyKey = idempotencyKey,
+        OrderRequest = request,
+        FailedAt = DateTime.UtcNow
+    };
+
+    await _deadLetterQueue.StoreAsync("failed-orders", message, exception).ConfigureAwait(false);
+}
 
         /// <summary>
         /// 问题点 4: 事件处理方法 - 可能导致内存泄漏
@@ -262,12 +308,34 @@ namespace OrderProcessing.Core.Services
             {
                 if (disposing)
                 {
-                    // TODO: Trae需要在这里正确清理事件订阅
-                    // 当前实现：没有正确取消事件订阅
+                    // 清理事件订阅，防止内存泄漏
+                    if (_paymentService != null)
+                    {
+                        _paymentService.PaymentCompleted -= OnPaymentCompleted;
+                        _paymentService.PaymentFailed -= OnPaymentFailed;
+                    }
 
-                    // TODO: Trae需要清理静态字典
-                    // 当前实现：没有清理静态字典
+                    // 清理事件 subscribers，防止内存泄漏
+                    OrderProcessed = null;
+                    OrderFailed = null;
+
+                    // 清理静态字典中所有订单的事件引用
+                    // 这将确保没有对当前实例的引用存在于静态字典中
+                    lock (_pendingOrders)
+                    {
+                        foreach (var order in _pendingOrders.Values)
+                        {
+                            // 确保订单没有引用当前实例的事件
+                            // 注意：这里假设Order类没有直接引用当前实例的事件
+                            // 如果有，需要在此处清理
+                        }
+                        // 清理静态字典中已完成或失败的订单
+                        CleanupPendingOrders();
+                    }
                 }
+
+            // 注意：静态计时器不应该在这里释放，因为它在静态构造函数中初始化，只被创建一次
+            // 如果在这里释放，后续的OrderProcessingService实例将无法正常工作
 
                 _disposed = true;
             }
@@ -286,6 +354,31 @@ namespace OrderProcessing.Core.Services
             lock (_pendingOrders)
             {
                 return _pendingOrders.Count;
+            }
+        }
+
+        /// <summary>
+        /// 清理静态字典中已完成或失败的订单
+        /// </summary>
+        private static void CleanupPendingOrders()
+        {
+            lock (_pendingOrders)
+            {
+                // 清理已完成或失败超过5分钟的订单
+                var ordersToRemove = new List<string>();
+                foreach (var kv in _pendingOrders)
+                {
+                    if ((kv.Value.Status == OrderStatus.Completed || kv.Value.Status == OrderStatus.Failed) &&
+                        (kv.Value.CompletedAt.HasValue ? DateTime.UtcNow - kv.Value.CompletedAt.Value : DateTime.UtcNow - kv.Value.FailedAt.Value) > TimeSpan.FromMinutes(5))
+                    {
+                        ordersToRemove.Add(kv.Key);
+                    }
+                }
+
+                foreach (var orderId in ordersToRemove)
+                {
+                    _pendingOrders.Remove(orderId);
+                }
             }
         }
 
